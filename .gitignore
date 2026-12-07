@@ -1,0 +1,7 @@
+.venv/
+__pycache__/
+*.pyc
+fyers_credentials.json
+.fno_budget.json
+*.xlsx
+*.log
