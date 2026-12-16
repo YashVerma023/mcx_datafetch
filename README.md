@@ -3,10 +3,9 @@
 Per-minute underlying + ATM option data from Fyers: pick one or more MCX
 commodities and/or NIFTY / BANKNIFTY / SENSEX, and a date, get the
 underlying's OHLCV, the per-minute dynamic-ATM CE and PE OHLCV, and a
-derived straddle (CE+PE) OHLCV — as charts in a dashboard, and as one
-downloadable Excel workbook PER SYMBOL (select 3 symbols, get 3 .xlsx
-downloads, each with every CE/PE/straddle sheet for that one symbol) plus
-per-series CSVs.
+derived straddle (CE+PE) OHLCV — as charts in a dashboard, and as a single
+**Download All** .zip (one .xlsx per symbol, plus a combined 1DOR-ready
+premium workbook — see "Exporting to 1DOR" below) plus per-series CSVs.
 
 NIFTY/BANKNIFTY/SENSEX work exactly like the MCX commodities, with one
 difference worth knowing: for an OLD (expired-contract) date, there is no
@@ -79,6 +78,44 @@ extra API call, pure arithmetic on data already fetched.
   older than that automatically falls to the expired-data path above
   (which goes back much further, just metered at 10/day).
 
+## Exporting to 1DOR (added 16-12-2026)
+
+The **Download All** button's .zip always includes, alongside each symbol's
+own .xlsx, a combined **`1DOR_premium_workbook_<date>.xlsx`** — one sheet
+per fetched symbol (lowercase name), `time | premium`, built from the
+already-fetched dynamic-ATM straddle's CLOSE (call + put combined, the same
+quantity 1DOR's own `premium_fetcher.py` calls "Synthetic Premium"). Zero
+extra Fyers calls. This file matches 1DOR's `index_io.read_index_sheets()`
+shape exactly, so it drops straight into 1DOR's "premium workbook" upload
+box — no reshaping, no changes needed on 1DOR's side.
+
+Tick **"Also fetch whole-chain option volume for 1DOR"** in the sidebar
+*before* clicking Fetch to also get a combined
+**`1DOR_volume_workbook_<date>.xlsx`** in the same zip. This is a
+deliberately different, much bigger number than the Straddle sheet's own
+volume column: it sums traded quantity across **every strike** of the
+option chain, matching 1DOR's existing "Index option volume" convention
+(`fyer_code/volume_fetcher.py` there) rather than just the handful of ATM
+strikes the underlying actually touched that day.
+
+This is **slow and, on an old date, limited**:
+
+- One extra paced Fyers call per CE+PE leg across the *whole* chain
+  (often 40-100+ strikes) — roughly an extra minute per symbol on a recent
+  (live-contract) date.
+- On an already-expired contract, every one of those calls is an
+  `fno_historical_data` call sharing the **same 10-calls/day account-wide
+  budget** as everything else this tool fetches (see "Two different Fyers
+  APIs" above). A full chain can burn through that almost immediately, so
+  most genuinely old dates will come back with a **partial** volume total
+  and a clear warning naming how many legs were missed — never a silently
+  wrong full-looking number. Leave the checkbox off unless you specifically
+  need this file; the per-symbol and premium exports never touch this
+  budget.
+
+Leave it unticked (the default) for a quick look at the charts, or when you
+only need 1DOR's premium line.
+
 ## Shares the Fyers account with the 1DOR project
 
 This project was seeded with the **same** Fyers app/account (`client_id`)
@@ -97,7 +134,8 @@ together blowing the account's 50/min cap) — running this tool alongside
 
 | File | Purpose |
 | --- | --- |
-| `mcx_fetch.py` | All Fyers logic: pacing, contract resolution (live vs expired path), candle fetching, dynamic-ATM/straddle assembly, the 10/day budget tracker. |
+| `mcx_fetch.py` | All Fyers logic: pacing, contract resolution (live vs expired path), candle fetching, dynamic-ATM/straddle assembly, whole-chain volume (for 1DOR export), the 10/day budget tracker. |
+| `dor_export.py` | Pure (no Fyers calls) builders for the 1DOR-compatible premium/volume workbooks bundled into the Download All zip. |
 | `fyers_auth.py` | Daily token refresh / health check (adapted from 1DOR's own script). |
 | `app.py` | Streamlit dashboard. |
 | `fyers_credentials.json` | `client_id` / `secret_key` / `redirect_uri` (same Fyers app as 1DOR) + today's `access_token`. Gitignored — don't commit it. |

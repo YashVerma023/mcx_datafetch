@@ -16,12 +16,14 @@ from __future__ import annotations
 
 import io
 import logging
+import zipfile
 from datetime import date, datetime, timedelta
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+import dor_export
 import mcx_fetch as mf
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
@@ -30,6 +32,7 @@ st.set_page_config(page_title="MCX / Index Data Fetch", layout="wide")
 
 STATE_RESULTS = "mcx_results"          # {symbol: MCXDayResult}
 STATE_FETCHED_DAY = "mcx_fetched_day"  # date actually used for the above
+STATE_CHAIN_VOLUME = "mcx_chain_volume"  # {symbol: ([["HH:MM", vol], ...], reason)}
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +99,28 @@ def build_symbol_workbook(symbol: str, result: "mf.MCXDayResult") -> bytes:
     return buf.getvalue()
 
 
+def build_download_all_zip(results: dict, fetched_day: date,
+                           chain_volume: dict | None = None) -> bytes:
+    """One .zip: each selected symbol's own .xlsx (unchanged from the
+    per-symbol download), plus a combined 1DOR-ready premium workbook, plus
+    — only when the sidebar's whole-chain-volume option was used for this
+    fetch — a combined 1DOR-ready volume workbook. Pure assembly from
+    already-fetched data; no Fyers calls happen here, so this is safe to
+    rebuild on every Streamlit rerun (e.g. as a download button's `data=`)."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for symbol, result in results.items():
+            zf.writestr(f"mcx_{symbol}_{fetched_day:%Y%m%d}.xlsx",
+                        build_symbol_workbook(symbol, result))
+        zf.writestr(f"1DOR_premium_workbook_{fetched_day:%Y%m%d}.xlsx",
+                    dor_export.build_premium_workbook(results))
+        if chain_volume:
+            zf.writestr(f"1DOR_volume_workbook_{fetched_day:%Y%m%d}.xlsx",
+                        dor_export.build_volume_workbook(chain_volume))
+    buf.seek(0)
+    return buf.getvalue()
+
+
 # ---------------------------------------------------------------------------
 # Sidebar — inputs + account/token status
 # ---------------------------------------------------------------------------
@@ -105,6 +130,17 @@ selected_symbols = st.sidebar.multiselect(
     "Symbols", options=list(mf.ALL_SYMBOLS), default=[])
 target_date = st.sidebar.date_input(
     "Date", value=date.today(), max_value=date.today())
+fetch_chain_volume_opt = st.sidebar.checkbox(
+    "Also fetch whole-chain option volume for 1DOR",
+    value=False,
+    help="Only needed if you plan to upload this data's volume into 1DOR's "
+         "\"Index option volume workbook\" box, which expects the FULL "
+         "option chain's traded quantity — a different, much bigger number "
+         "than the ATM-only Straddle volume this page already shows. "
+         "SLOW: roughly one extra minute per symbol (one paced Fyers call "
+         "per CE+PE leg across the whole chain). On an already-expired "
+         "contract it also spends from the same 10-calls/day budget shown "
+         "below, shared with everything else fetched today.")
 fetch_clicked = st.sidebar.button("Fetch", type="primary", disabled=not selected_symbols)
 
 st.sidebar.divider()
@@ -150,6 +186,23 @@ if fetch_clicked:
         st.session_state[STATE_RESULTS] = results
         st.session_state[STATE_FETCHED_DAY] = target_date
 
+        chain_volume = {}
+        if fetch_chain_volume_opt:
+            vol_progress = st.progress(0.0, text="Starting whole-chain volume…")
+            for i, symbol in enumerate(selected_symbols):
+                vol_progress.progress(
+                    i / len(selected_symbols),
+                    text=f"Whole-chain option volume for {symbol} — this is the "
+                         "slow one, often a minute or more…")
+                points, reason = mf.fetch_chain_volume(
+                    client, symbol, target_date, seed_result=results[symbol])
+                chain_volume[symbol] = (points, reason)
+                if reason:
+                    st.warning(f"{symbol} whole-chain volume: {reason}")
+            vol_progress.progress(1.0, text="Done")
+            vol_progress.empty()
+        st.session_state[STATE_CHAIN_VOLUME] = chain_volume
+
 
 # ---------------------------------------------------------------------------
 # Results
@@ -162,15 +215,22 @@ if not results:
     st.info("Pick symbols and a date in the sidebar, then click Fetch.")
 else:
     st.subheader(f"Results — {fetched_day:%d %b %Y}")
-    st.caption("One Excel file per symbol — click each to download it separately.")
-    cols = st.columns(len(results))
-    for col, (symbol, result) in zip(cols, results.items()):
-        with col:
-            st.download_button(
-                f"Download {symbol}.xlsx", data=build_symbol_workbook(symbol, result),
-                file_name=f"mcx_{symbol}_{fetched_day:%Y%m%d}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                key=f"xlsx_{symbol}")
+    chain_volume = st.session_state.get(STATE_CHAIN_VOLUME) or {}
+    st.caption(
+        "One click downloads a .zip with each symbol's own .xlsx, plus a "
+        "combined 1DOR-ready premium workbook"
+        + (" and a combined 1DOR-ready volume workbook" if chain_volume else "")
+        + " — drop those straight into 1DOR's matching upload boxes, no "
+          "reshaping needed.")
+    st.download_button(
+        "⬇ Download All (.zip)",
+        data=build_download_all_zip(results, fetched_day, chain_volume),
+        file_name=f"mcx_fetch_{fetched_day:%Y%m%d}.zip",
+        mime="application/zip", key="zip_all", type="primary")
+    if not chain_volume:
+        st.caption("Tip: tick \"Also fetch whole-chain option volume for "
+                  "1DOR\" in the sidebar before Fetch to also include a "
+                  "1DOR-ready volume workbook here (adds real fetch time).")
 
     for symbol, result in results.items():
         with st.expander(f"{symbol} — {result.path or '?'} path"

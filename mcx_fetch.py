@@ -752,3 +752,99 @@ def fetch_symbol_day(client, root: str, target_date: date) -> MCXDayResult:
         ])
     result.straddle = straddle_rows
     return result
+
+
+# ---------------------------------------------------------------------------
+# Whole-option-chain volume — for the 1DOR-compatible export (dor_export.py),
+# NOT used by fetch_symbol_day()/the on-screen tabs above, which only ever
+# touch the handful of strikes the dynamic ATM actually walked through.
+# ---------------------------------------------------------------------------
+
+def _volume_points(per_epoch: Dict[int, float]) -> List[list]:
+    """{epoch: volume} -> [["HH:MM", volume], ...], time-sorted. 1-minute
+    candles are already unique per epoch, so no further bucketing is
+    needed — this only formats and sorts."""
+    return [[datetime.fromtimestamp(e).strftime("%H:%M"), v]
+            for e, v in sorted(per_epoch.items())]
+
+
+def fetch_chain_volume(client, root: str, target_date: date,
+                       seed_result: Optional["MCXDayResult"] = None
+                       ) -> Tuple[List[list], Optional[str]]:
+    """([["HH:MM", volume], ...], reason) — total traded QUANTITY (CE+PE)
+    summed across EVERY strike of root's option chain for target_date.
+
+    This is 1DOR's "Index option volume" convention (see that project's
+    fyer_code/volume_fetcher.py and marketdata.fetch_index_option_volume) —
+    deliberately a DIFFERENT, much bigger number than fetch_symbol_day's own
+    Straddle volume column, which only sums the few ATM strikes the
+    underlying actually touched that day, not the whole chain. Confirmed
+    with the desk 16-12-2026: the two are not meant to match.
+
+    COST: one paced call per CE+PE leg across the WHOLE chain, often 40-100+
+    strikes — roughly a minute on the LIVE path (cheap, just slow). On the
+    EXPIRED path every leg is an `fno_historical_data` call sharing the SAME
+    10-calls/day account-wide budget as everything else this module fetches
+    (see FNO_DAILY_CAP) — a full chain burns through that almost
+    immediately, so most genuinely historical dates will come back with a
+    partial total and a reason explaining it, never a silently-wrong full-
+    looking number.
+
+    `seed_result`, if given, is an already-fetched MCXDayResult for the SAME
+    root/date/contract (from fetch_symbol_day) — whichever strikes the
+    dynamic ATM already touched are reused from it instead of being fetched
+    a second time, so this only spends NEW calls on the remaining strikes."""
+    contract, err = resolve_contract(client, root, target_date)
+    if err or contract is None:
+        return [], err or f"{root}: could not resolve a contract"
+    strikes = contract.strikes
+    if not strikes:
+        return [], f"{root}: contract resolved but has no usable CE/PE strikes"
+
+    already: Dict[int, Dict[str, List[list]]] = {}
+    if (seed_result is not None and seed_result.path == contract.path
+            and seed_result.expiry == contract.expiry):
+        already = seed_result.option_candles
+
+    per_epoch: Dict[int, float] = {}
+    failed: List[str] = []
+    total_legs = len(strikes) * 2
+    done_legs = 0
+    for strike in strikes:
+        legs = contract.option_symbols.get(strike, {})
+        seeded = already.get(strike, {})
+        for side in ("CE", "PE"):
+            sym = legs.get(side)
+            if not sym:
+                continue
+            done_legs += 1
+            if side in seeded:
+                candles, reason = seeded[side], None
+            else:
+                candles, reason = fetch_candles(client, sym, target_date, contract.path)
+            if reason:
+                failed.append(f"{sym}: {reason}")
+                if contract.path == "expired" and fno_calls_remaining() <= 0:
+                    logger.warning("%s: chain volume stopped after %d of %d legs "
+                                   "— expired-data budget exhausted", root,
+                                   done_legs, total_legs)
+                    return (_volume_points(per_epoch),
+                            f"stopped after {done_legs} of {total_legs} legs — "
+                            f"today's {FNO_DAILY_CAP}-call expired-data budget "
+                            "ran out; the volume total is incomplete")
+                continue
+            for row in candles:
+                per_epoch[row[0]] = per_epoch.get(row[0], 0.0) + float(row[5])
+
+    if failed:
+        # a partial sum is a WRONG number, not a small one — say so, same
+        # rule as marketdata.fetch_index_option_volume in 1DOR
+        return (_volume_points(per_epoch),
+                f"{len(failed)} of {total_legs} {root} legs failed "
+                f"({failed[0]}) — the volume line is incomplete")
+    if not per_epoch:
+        return [], f"no {root} option volume on {target_date:%d-%b-%Y}"
+    total = sum(per_epoch.values())
+    logger.info("%s chain volume: %d strikes (%d legs), total %s", root,
+               len(strikes), total_legs, f"{total:,.0f}")
+    return _volume_points(per_epoch), None
